@@ -40,6 +40,7 @@ func (s *reconnectState) attemptFailed() {
 type clientSession interface {
 	Start() error
 	Done() <-chan error
+	Incoming() <-chan *buf.Buffer
 	EnqueueDataPacketBuffers(packetBuffers []*buf.Buffer) error
 	Fail(err error)
 	Close() error
@@ -79,7 +80,10 @@ func isTerminalError(err error) bool {
 
 func (c *Client) runSupervisor(ctx context.Context) {
 	defer close(c.supervisorDone)
-	defer c.closeSupervisorState()
+	c.finishSupervisor(c.maintainTunnel(ctx))
+}
+
+func (c *Client) maintainTunnel(ctx context.Context) error {
 	var web *webSession
 	defer func() {
 		c.releaseWebSession(web)
@@ -87,7 +91,7 @@ func (c *Client) runSupervisor(ctx context.Context) {
 	reconnect := newReconnectState()
 	for {
 		if ctx.Err() != nil || c.isClosed() {
-			return
+			return nil
 		}
 		if c.isSuspended() {
 			// Nothing keeps an authenticated session across a suspension: the
@@ -95,7 +99,7 @@ func (c *Client) runSupervisor(ctx context.Context) {
 			// may refuse a second login beside one it still counts as online.
 			web = c.discardWebSession(web)
 			if !c.waitResumed(ctx) {
-				return
+				return nil
 			}
 			// Resuming starts a run of its own. The tunnel that follows is not
 			// the continuation of one the network took away, so it is not
@@ -106,16 +110,15 @@ func (c *Client) runSupervisor(ctx context.Context) {
 			authenticated, err := c.authenticate(ctx)
 			if err != nil {
 				if ctx.Err() != nil || c.isClosed() {
-					return
+					return nil
 				}
 				if isTerminalError(err) {
 					c.options.Logger.ErrorContext(ctx, "easyconnect authentication failed permanently: ", err)
-					c.setTerminalError(err)
-					return
+					return err
 				}
 				c.options.Logger.DebugContext(ctx, "authentication failed; retrying in ", reconnect.backoff, ": ", err)
 				if !c.waitClientReconnectBackoff(ctx, &reconnect) {
-					return
+					return nil
 				}
 				reconnect.attemptFailed()
 				continue
@@ -134,7 +137,7 @@ func (c *Client) runSupervisor(ctx context.Context) {
 			published, err = c.runSession(ctx, session, reconnect.established)
 		}
 		if ctx.Err() != nil || c.isClosed() {
-			return
+			return nil
 		}
 		if errors.Is(err, ErrClientSuspended) || c.isSuspended() {
 			// A suspension takes the session with the tunnel, whether or not
@@ -145,8 +148,7 @@ func (c *Client) runSupervisor(ctx context.Context) {
 		}
 		if isTerminalError(err) {
 			c.options.Logger.ErrorContext(ctx, "easyconnect tunnel failed permanently: ", err)
-			c.setTerminalError(err)
-			return
+			return err
 		}
 		// The gateway ties the tunnel to the authenticated session,
 		// so a failed tunnel restarts from the web endpoints with a fresh one.
@@ -160,7 +162,7 @@ func (c *Client) runSupervisor(ctx context.Context) {
 		}
 		c.options.Logger.DebugContext(ctx, "tunnel connection failed; retrying in ", reconnect.backoff, ": ", err)
 		if !c.waitClientReconnectBackoff(ctx, &reconnect) {
-			return
+			return nil
 		}
 		reconnect.attemptFailed()
 	}
@@ -171,25 +173,33 @@ func (c *Client) discardWebSession(web *webSession) *webSession {
 	return nil
 }
 
-func (c *Client) runSession(ctx context.Context, session *tunnelSession, reestablishment bool) (bool, error) {
+func (c *Client) runSession(ctx context.Context, session *tunnelSession, reestablishment bool) (published bool, err error) {
 	if !c.setCurrentSession(ctx, session) {
 		return false, E.Errors(session.Close(), ErrClientClosed)
 	}
-	err := session.Start()
-	if err != nil {
+	defer func() {
+		err = E.Errors(err, session.Close())
 		c.clearCurrentSession(session)
-		return false, E.Errors(err, session.Close())
+		session.drainIncoming()
+		if published {
+			// The address the gateway assigned belonged to this session, and the next
+			// session may be handed a different one, so a caller that programmed a TUN
+			// device from the configuration hears that it no longer applies.
+			c.tunnel.publish(TunnelEventDisconnect, TunnelConfiguration{})
+		}
+	}()
+	err = session.Start()
+	if err != nil {
+		return false, err
 	}
 	reason := TunnelEventInitial
 	if reestablishment {
 		reason = TunnelEventReestablishment
 	}
-	configuration := c.setTunnelConfiguration(session.TunnelConfiguration())
-	if !c.publishCurrentSession(ctx, session) {
-		c.clearCurrentSession(session)
-		return false, E.Errors(session.Close(), ErrClientClosed)
+	if !c.publishCurrentSession(ctx, session, reason) {
+		return false, ErrClientClosed
 	}
-	c.publishTunnelEvent(reason, configuration)
+	published = true
 	if reason == TunnelEventInitial {
 		c.options.Logger.InfoContext(ctx, "easyconnect tunnel established")
 	} else {
@@ -198,32 +208,24 @@ func (c *Client) runSession(ctx context.Context, session *tunnelSession, reestab
 	if c.isSuspended() {
 		session.Fail(ErrClientSuspended)
 	}
-	var sessionErr error
 	select {
 	case <-ctx.Done():
 	case doneErr, open := <-session.Done():
 		if open {
-			sessionErr = doneErr
+			err = doneErr
 		}
 	}
-	sessionErr = E.Errors(sessionErr, session.Close())
-	c.clearCurrentSession(session)
-	// The address the gateway assigned belonged to this session, and the next
-	// session may be handed a different one, so a caller that programmed a TUN
-	// device from the configuration hears that it no longer applies.
-	c.setTunnelConfiguration(TunnelConfiguration{})
-	c.publishTunnelEvent(TunnelEventDisconnect, TunnelConfiguration{})
-	if sessionErr == nil {
-		sessionErr = E.New("tunnel ended without an error")
+	if err == nil && ctx.Err() == nil {
+		err = E.New("tunnel ended without an error")
 	}
-	return true, sessionErr
+	return published, err
 }
 
 func (c *Client) waitClientReconnectBackoff(ctx context.Context, reconnect *reconnectState) bool {
 	wait := reconnect.backoff
 	if reconnect.reconnecting {
 		if reconnect.timeoutRemaining <= 0 {
-			c.setTerminalError(ErrReconnectTimeout)
+			c.finishSupervisor(ErrReconnectTimeout)
 			return false
 		}
 		wait = min(wait, reconnect.timeoutRemaining)
@@ -253,12 +255,13 @@ func (c *Client) setCurrentSession(ctx context.Context, session clientSession) b
 	return true
 }
 
-func (c *Client) publishCurrentSession(ctx context.Context, session clientSession) bool {
+func (c *Client) publishCurrentSession(ctx context.Context, session clientSession, reason TunnelEventReason) bool {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
 	if c.closed || c.terminalError != nil || ctx.Err() != nil || c.currentSession != session || !session.Ready() {
 		return false
 	}
+	c.tunnel.publish(reason, session.TunnelConfiguration())
 	c.publishedSession = session
 	c.signalStateChangedLocked()
 	return true
@@ -283,23 +286,33 @@ func (c *Client) readySession() clientSession {
 	return c.currentSession
 }
 
-func (c *Client) setTerminalError(err error) {
-	if err == nil {
-		err = E.New("session terminated")
-	}
+func (c *Client) finishSupervisor(err error) {
 	c.lifecycleAccess.Lock()
-	if c.closed {
+	if c.closed || c.terminalError != nil {
 		c.lifecycleAccess.Unlock()
 		return
 	}
-	if c.terminalError == nil {
+	if err == nil {
+		c.closed = true
+	} else {
 		c.terminalError = err
-		c.signalStateChangedLocked()
+	}
+	if c.tunnel != nil {
+		c.tunnel.close()
+	}
+	session := c.currentSession
+	if err == nil {
+		c.currentSession = nil
+		c.publishedSession = nil
 	}
 	cancelSupervisor := c.supervisorCancel
+	c.signalStateChangedLocked()
 	c.lifecycleAccess.Unlock()
 	if cancelSupervisor != nil {
 		cancelSupervisor()
+	}
+	if err != nil && session != nil {
+		session.Fail(err)
 	}
 }
 
@@ -312,37 +325,27 @@ func (c *Client) isClosed() bool {
 func (c *Client) isSuspended() bool {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
-	return c.suspended.Load()
+	return c.resumed != nil
 }
 
 func (c *Client) waitResumed(ctx context.Context) bool {
-	c.lifecycleAccess.Lock()
-	if !c.suspended.Load() {
+	for ctx.Err() == nil {
+		c.lifecycleAccess.Lock()
+		resumed := c.resumed
 		c.lifecycleAccess.Unlock()
-		return true
+		if resumed == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-resumed:
+		}
 	}
-	resumed := c.resumed
-	c.lifecycleAccess.Unlock()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-resumed:
-		return true
-	}
+	return false
 }
 
 func (c *Client) signalStateChangedLocked() {
 	close(c.stateChanged)
 	c.stateChanged = make(chan struct{})
-}
-
-func (c *Client) closeSupervisorState() {
-	c.lifecycleAccess.Lock()
-	if !c.closed && c.terminalError == nil {
-		c.closed = true
-	}
-	c.currentSession = nil
-	c.publishedSession = nil
-	c.signalStateChangedLocked()
-	c.lifecycleAccess.Unlock()
 }

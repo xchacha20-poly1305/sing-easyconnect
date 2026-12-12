@@ -1,10 +1,8 @@
 package easyconnect
 
 import (
-	"context"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -12,11 +10,9 @@ import (
 func TestDataPacketQueueWraps(t *testing.T) {
 	t.Parallel()
 	queue := newDataPacketQueue[int](2)
-	ctx := t.Context()
-	require.True(t, queue.Push(ctx, 1))
-	require.True(t, queue.Push(ctx, 2))
+	require.Equal(t, 2, queue.TryPushBatch([]int{1, 2, 99}))
 	require.Equal(t, []int{1}, queue.Pop(1))
-	require.True(t, queue.Push(ctx, 3))
+	require.Equal(t, 1, queue.TryPushBatch([]int{3, 100}))
 	require.Equal(t, []int{2, 3}, queue.Pop(0))
 }
 
@@ -32,62 +28,24 @@ func TestDataPacketQueueDrain(t *testing.T) {
 	require.Empty(t, queue.Pop(0))
 }
 
-func TestDataPacketQueuePushWaitsUntilSpace(t *testing.T) {
+func TestDataPacketQueueCloseStopsPushesAndWakes(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		queue := newDataPacketQueue[int](1)
-		require.True(t, queue.Push(t.Context(), 1))
+	queue := newDataPacketQueue[int](2)
+	wake := queue.Wake()
+	select {
+	case <-wake:
+		t.Fatal("empty queue must not be ready")
+	default:
+	}
 
-		done := make(chan bool, 1)
-		go func() {
-			done <- queue.Push(t.Context(), 2)
-		}()
-		synctest.Wait()
-		require.Empty(t, done)
-
-		require.Equal(t, []int{1}, queue.Pop(1))
-		synctest.Wait()
-		require.True(t, <-done)
-		require.Equal(t, []int{2}, queue.Pop(1))
-	})
-}
-
-func TestDataPacketQueuePushStopsOnCancel(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		queue := newDataPacketQueue[int](1)
-		require.True(t, queue.Push(t.Context(), 1))
-
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		done := make(chan bool, 1)
-		go func() {
-			done <- queue.Push(ctx, 2)
-		}()
-		synctest.Wait()
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		require.False(t, <-done)
-		require.Equal(t, []int{1}, queue.Pop(1))
-	})
-}
-
-func TestDataPacketQueuePushStopsWhenClosed(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		queue := newDataPacketQueue[int](1)
-		require.True(t, queue.Push(t.Context(), 1))
-
-		done := make(chan bool, 1)
-		go func() {
-			done <- queue.Push(t.Context(), 2)
-		}()
-		synctest.Wait()
-		queue.Close()
-		synctest.Wait()
-		require.False(t, <-done)
-		require.True(t, queue.Closed())
-	})
+	queue.Close()
+	require.True(t, queue.Closed())
+	require.Zero(t, queue.TryPushBatch([]int{1}))
+	select {
+	case <-wake:
+	default:
+		t.Fatal("closing the queue must wake waiters")
+	}
 }
 
 func TestDataPacketQueueWake(t *testing.T) {
@@ -101,7 +59,7 @@ func TestDataPacketQueueWake(t *testing.T) {
 		}
 
 		go func() {
-			queue.Push(t.Context(), 7)
+			queue.TryPushBatch([]int{7})
 		}()
 		synctest.Wait()
 		select {

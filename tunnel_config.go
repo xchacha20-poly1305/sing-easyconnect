@@ -3,6 +3,9 @@ package easyconnect
 import (
 	"net/netip"
 	"slices"
+	"sync"
+
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type TunnelEventReason string
@@ -43,6 +46,71 @@ type TunnelEvent struct {
 	Reason TunnelEventReason
 	// Configuration is zero when Reason is TunnelEventDisconnect.
 	Configuration TunnelConfiguration
+}
+
+type tunnelPublisher struct {
+	access        sync.Mutex
+	configuration TunnelConfiguration
+	onEvent       func(TunnelEvent) error
+	wake          *sync.Cond
+	events        []TunnelEvent
+	stopped       bool
+}
+
+func newTunnelPublisher(onEvent func(TunnelEvent) error) *tunnelPublisher {
+	publisher := &tunnelPublisher{onEvent: onEvent}
+	publisher.wake = sync.NewCond(&publisher.access)
+	return publisher
+}
+
+func (p *tunnelPublisher) configurationSnapshot() TunnelConfiguration {
+	p.access.Lock()
+	defer p.access.Unlock()
+	return cloneTunnelConfiguration(p.configuration)
+}
+
+func (p *tunnelPublisher) publish(reason TunnelEventReason, configuration TunnelConfiguration) {
+	p.access.Lock()
+	p.configuration = configuration
+	if p.onEvent != nil && !p.stopped {
+		p.events = append(p.events, TunnelEvent{
+			Reason:        reason,
+			Configuration: cloneTunnelConfiguration(configuration),
+		})
+		p.wake.Signal()
+	}
+	p.access.Unlock()
+}
+
+func (p *tunnelPublisher) dispatch(fail func(error)) {
+	for {
+		p.access.Lock()
+		for len(p.events) == 0 && !p.stopped {
+			p.wake.Wait()
+		}
+		if p.stopped {
+			p.events = nil
+			p.access.Unlock()
+			return
+		}
+		event := p.events[0]
+		p.events[0] = TunnelEvent{}
+		p.events = p.events[1:]
+		p.access.Unlock()
+		if err := p.onEvent(event); err != nil {
+			p.close()
+			fail(E.Errors(errTunnelEvent, E.Cause(err, "handle easyconnect tunnel event")))
+			return
+		}
+	}
+}
+
+func (p *tunnelPublisher) close() {
+	p.access.Lock()
+	p.stopped = true
+	p.events = nil
+	p.wake.Signal()
+	p.access.Unlock()
 }
 
 func cloneTunnelConfiguration(configuration TunnelConfiguration) TunnelConfiguration {

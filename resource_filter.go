@@ -2,9 +2,9 @@ package easyconnect
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
-	"github.com/sagernet/sing/common"
 )
 
 // resourceFilter answers whether the gateway published a destination. Sending a
@@ -50,12 +50,12 @@ func (f *resourceFilter) permits(packet []byte) bool {
 	if !loaded {
 		return false
 	}
-	if common.Any(f.singleAddresses[destination], func(it PortRange) bool {
+	if slices.ContainsFunc(f.singleAddresses[destination], func(it PortRange) bool {
 		return port == 0 || it.Contains(port)
 	}) {
 		return true
 	}
-	if common.Any(f.prefixes, func(it filteredPrefix) bool {
+	if slices.ContainsFunc(f.prefixes, func(it filteredPrefix) bool {
 		return it.prefix.Contains(destination) && (port == 0 || it.ports.Contains(port))
 	}) {
 		return true

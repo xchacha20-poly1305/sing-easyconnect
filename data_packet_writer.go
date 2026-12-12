@@ -37,12 +37,14 @@ func (s *tunnelSession) runOutgoingDataPacketWriter() {
 		// which the supervisor turns into a reconnection.
 		err := s.WriteDataPacketBuffers(packetBuffers)
 		if err != nil {
-			s.client.options.Logger.Debug(E.Cause(err, "write outbound data packets"))
+			s.logger.Debug(E.Cause(err, "write outbound data packets"))
 		}
 	}
 }
 
 func (s *tunnelSession) dropOutboundDataPackets(packetBuffers []*buf.Buffer) {
 	buf.ReleaseMulti(packetBuffers)
-	s.client.droppedOutgoingDataPackets.Add(uint64(len(packetBuffers)))
+	if s.droppedOutgoing != nil {
+		s.droppedOutgoing.Add(uint64(len(packetBuffers)))
+	}
 }

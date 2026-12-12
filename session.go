@@ -14,12 +14,17 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 )
 
 const receiveBufferSize = 16 * 1024
 
 type tunnelSession struct {
-	client        *Client
+	parentContext      context.Context
+	logger             logger.ContextLogger
+	dataChannelTimeout time.Duration
+	droppedOutgoing    *atomic.Uint64
+
 	keepalive     *keepaliveChannel
 	command       net.Conn
 	upload        net.Conn
@@ -30,6 +35,7 @@ type tunnelSession struct {
 	configuration TunnelConfiguration
 
 	dataKeepalive *dataChannelKeepalive
+	incoming      chan *buf.Buffer
 	// outgoing holds the datagrams the writer goroutine has yet to put on the
 	// upload channel. It belongs to the session because the upload channel
 	// does: a tunnel that ends takes its backlog with it.
@@ -56,9 +62,13 @@ func (c *Client) connectTunnel(ctx context.Context, web *webSession) (*tunnelSes
 		destination.Port = web.parameters.tunnelPort
 	}
 	session := &tunnelSession{
-		client:   c,
-		done:     make(chan error, 1),
-		outgoing: newDataPacketQueue[*buf.Buffer](c.queueLength),
+		parentContext:      c.options.Context,
+		logger:             c.options.Logger,
+		dataChannelTimeout: c.options.DataChannelTimeout,
+		droppedOutgoing:    &c.droppedOutgoingDataPackets,
+		done:               make(chan error, 1),
+		incoming:           make(chan *buf.Buffer, c.queueLength),
+		outgoing:           newDataPacketQueue[*buf.Buffer](c.queueLength),
 	}
 	keepaliveStart := c.created
 	if !c.options.KeepAliveSequenceDisguiseDisabled {
@@ -146,7 +156,7 @@ func (c *Client) tunnelMTU(parameters tunnelParameters) uint32 {
 }
 
 func (s *tunnelSession) Start() error {
-	s.runContext, s.stopRunning = context.WithCancel(s.client.options.Context)
+	s.runContext, s.stopRunning = context.WithCancel(s.parentContext)
 	s.markWritten()
 	s.markInbound()
 	s.ready.Store(true)
@@ -207,8 +217,38 @@ func (s *tunnelSession) runReceiveChannel() {
 			packetBuffer.Release()
 			continue
 		}
-		s.client.pushIncomingDataPacketContext(s.runContext, packetBuffer)
+		s.deliverIncoming(packetBuffer)
 	}
+}
+
+func (s *tunnelSession) deliverIncoming(packetBuffer *buf.Buffer) {
+	if packetBuffer == nil {
+		return
+	}
+	if packetBuffer.IsEmpty() {
+		packetBuffer.Release()
+		return
+	}
+	select {
+	case s.incoming <- packetBuffer:
+	case <-s.runContext.Done():
+		packetBuffer.Release()
+	}
+}
+
+func (s *tunnelSession) drainIncoming() {
+	for {
+		select {
+		case packetBuffer := <-s.incoming:
+			packetBuffer.Release()
+		default:
+			return
+		}
+	}
+}
+
+func (s *tunnelSession) Incoming() <-chan *buf.Buffer {
+	return s.incoming
 }
 
 func (s *tunnelSession) Done() <-chan error {
@@ -234,7 +274,9 @@ func (s *tunnelSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) erro
 	for index, packetBuffer := range packetBuffers {
 		if s.filter != nil && !s.filter.permits(packetBuffer.Bytes()) {
 			// The gateway drops the tunnel over a datagram it did not publish.
-			s.client.droppedOutgoingDataPackets.Add(1)
+			if s.droppedOutgoing != nil {
+				s.droppedOutgoing.Add(1)
+			}
 			continue
 		}
 		packetBuffers[index] = frameDataPacket(packetBuffer, s.encoding)
@@ -250,10 +292,10 @@ func (s *tunnelSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) erro
 	// connection the path stopped forwarding is reported by nothing but this
 	// deadline; without it the write would hold until the kernel gives up
 	// retransmitting, minutes later.
-	deadlineErr := s.upload.SetWriteDeadline(time.Now().Add(s.client.options.DataChannelTimeout))
+	deadlineErr := s.upload.SetWriteDeadline(time.Now().Add(s.dataChannelTimeout))
 	if deadlineErr != nil {
 		s.writeDeadlineFailed.Do(func() {
-			s.client.options.Logger.Warn(E.Cause(deadlineErr, "upload channel takes no write deadline"))
+			s.logger.Warn(E.Cause(deadlineErr, "upload channel takes no write deadline"))
 		})
 	}
 	_, err := frames.WriteTo(s.upload)

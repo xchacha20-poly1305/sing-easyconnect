@@ -13,6 +13,7 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 const maximumResponseLength = 8 << 20
@@ -43,20 +44,23 @@ func (c *Client) serverDestination() M.Socksaddr {
 	return M.ParseSocksaddr(net.JoinHostPort(c.serverURL.Hostname(), port))
 }
 
-func newHTTPClient(client *Client, tlsConfig *tls.Config) (*http.Client, *http.Transport, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, nil, E.Cause(err, "create easyconnect cookie jar")
-	}
+func newHTTPTransport(dialer N.Dialer, tlsConfig *tls.Config) *http.Transport {
 	transportTLSConfig := tlsConfig.Clone()
 	transportTLSConfig.NextProtos = []string{"http/1.1"}
-	transport := &http.Transport{
+	return &http.Transport{
 		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			return client.options.Dialer.DialContext(ctx, network, M.ParseSocksaddr(address))
+			return dialer.DialContext(ctx, network, M.ParseSocksaddr(address))
 		},
 		ForceAttemptHTTP2:  false,
 		TLSClientConfig:    transportTLSConfig,
 		DisableCompression: true,
+	}
+}
+
+func newHTTPClient(transport *http.Transport) (*http.Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, E.Cause(err, "create easyconnect cookie jar")
 	}
 	return &http.Client{
 		Transport: transport,
@@ -64,7 +68,7 @@ func newHTTPClient(client *Client, tlsConfig *tls.Config) (*http.Client, *http.T
 		CheckRedirect: func(request *http.Request, previousRequests []*http.Request) error {
 			return E.New("unexpected redirect to ", request.URL.Redacted())
 		},
-	}, transport, nil
+	}, nil
 }
 
 func (c *Client) endpointURL(path string, query url.Values) string {
@@ -74,7 +78,7 @@ func (c *Client) endpointURL(path string, query url.Values) string {
 	return endpoint.String()
 }
 
-func (c *Client) requestXML(ctx context.Context, method string, endpoint string, body url.Values) (*xmlElement, error) {
+func requestXML(ctx context.Context, httpClient *http.Client, method string, endpoint string, body url.Values) (*xmlElement, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = strings.NewReader(body.Encode())
@@ -88,7 +92,7 @@ func (c *Client) requestXML(ctx context.Context, method string, endpoint string,
 	if body != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	response, err := c.httpClient.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return nil, err
 	}

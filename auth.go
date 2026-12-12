@@ -26,6 +26,7 @@ const (
 )
 
 type webSession struct {
+	httpClient *http.Client
 	twfID      string
 	parameters tunnelParameters
 	resources  []Resource
@@ -37,12 +38,16 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 	// up, and a gateway that drops idle connections must not fail a later
 	// request.
 	defer c.httpTransport.CloseIdleConnections()
+	httpClient, err := newHTTPClient(c.httpTransport)
+	if err != nil {
+		return nil, err
+	}
 	authQuery := url.Values{
 		"dev":      {c.options.Device},
 		"language": {c.options.Language},
 		"type":     {"cs"},
 	}
-	document, err := c.requestXML(ctx, http.MethodGet, c.endpointURL("/por/login_auth.csp", authQuery), nil)
+	document, err := requestXML(ctx, httpClient, http.MethodGet, c.endpointURL("/por/login_auth.csp", authQuery), nil)
 	if err != nil {
 		return nil, E.Cause(err, "login_auth.csp")
 	}
@@ -55,7 +60,7 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 		return nil, E.Cause(err, "login_auth.csp")
 	}
 
-	document, err = c.requestXML(ctx, http.MethodPost, c.endpointURL("/por/login_psw.csp", authQuery), url.Values{
+	document, err = requestXML(ctx, httpClient, http.MethodPost, c.endpointURL("/por/login_psw.csp", authQuery), url.Values{
 		"svpn_name":     {c.options.Username},
 		"svpn_password": {c.options.Password},
 	})
@@ -71,7 +76,7 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 		return nil, E.Cause(err, "login_psw.csp")
 	}
 
-	document, err = c.requestXML(ctx, http.MethodGet, c.endpointURL("/por/conf.csp", nil), nil)
+	document, err = requestXML(ctx, httpClient, http.MethodGet, c.endpointURL("/por/conf.csp", nil), nil)
 	if err != nil {
 		return nil, E.Cause(err, "conf.csp")
 	}
@@ -79,11 +84,15 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 	if err != nil {
 		return nil, E.Cause(err, "conf.csp")
 	}
-	session := &webSession{twfID: twfID, parameters: parameters}
+	session := &webSession{
+		httpClient: httpClient,
+		twfID:      twfID,
+		parameters: parameters,
+	}
 	if c.options.ResourceRoutesDisabled {
 		return session, nil
 	}
-	document, err = c.requestXML(ctx, http.MethodGet, c.endpointURL("/por/rclist.csp", url.Values{"rnd": {resourceListNonce}}), nil)
+	document, err = requestXML(ctx, httpClient, http.MethodGet, c.endpointURL("/por/rclist.csp", url.Values{"rnd": {resourceListNonce}}), nil)
 	if err != nil {
 		// The resource list only refines the tunnel routes;
 		// a gateway that refuses it still carries traffic.
@@ -104,7 +113,7 @@ func (c *Client) releaseWebSession(session *webSession) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.options.Context), logoutTimeout)
 	defer cancel()
 	defer c.httpTransport.CloseIdleConnections()
-	_, err := c.requestXML(ctx, http.MethodGet, c.endpointURL("/por/logout.csp", nil), nil)
+	_, err := requestXML(ctx, session.httpClient, http.MethodGet, c.endpointURL("/por/logout.csp", nil), nil)
 	if err != nil {
 		c.options.Logger.DebugContext(ctx, "logout.csp: ", err)
 	}

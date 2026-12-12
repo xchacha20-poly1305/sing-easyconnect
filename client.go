@@ -35,23 +35,14 @@ type Client struct {
 	// the client and in its sessions is sized from it.
 	queueLength   int
 	serverURL     *url.URL
-	httpClient    *http.Client
 	httpTransport *http.Transport
-
-	configurationAccess sync.RWMutex
-	tunnelConfiguration TunnelConfiguration
-	tunnelEventAccess   sync.Mutex
-	tunnelEvents        []TunnelEvent
-	tunnelEventWake     chan struct{}
-	tunnelEventStopped  bool
+	tunnel        *tunnelPublisher
 
 	droppedOutgoingDataPackets atomic.Uint64
-	incomingDataPackets        *dataPacketQueue[*buf.Buffer]
 
 	lifecycleAccess  sync.Mutex
 	started          bool
 	closed           bool
-	suspended        atomic.Bool
 	resumed          chan struct{}
 	terminalError    error
 	currentSession   clientSession
@@ -113,20 +104,15 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{
-		options:             options,
-		created:             time.Now(),
-		queueLength:         queueLength,
-		serverURL:           serverURL,
-		tunnelEventWake:     make(chan struct{}, 1),
-		incomingDataPackets: newDataPacketQueue[*buf.Buffer](queueLength),
-		stateChanged:        make(chan struct{}),
-	}
-	client.httpClient, client.httpTransport, err = newHTTPClient(client, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	return client, nil
+	return &Client{
+		options:       options,
+		created:       time.Now(),
+		queueLength:   queueLength,
+		serverURL:     serverURL,
+		httpTransport: newHTTPTransport(options.Dialer, tlsConfig),
+		tunnel:        newTunnelPublisher(options.OnTunnelEvent),
+		stateChanged:  make(chan struct{}),
+	}, nil
 }
 
 func (c *Client) Start() error {
@@ -144,8 +130,8 @@ func (c *Client) Start() error {
 	c.supervisorDone = make(chan struct{})
 	c.started = true
 	c.lifecycleAccess.Unlock()
-	if c.options.OnTunnelEvent != nil {
-		go c.runTunnelEventDispatcher()
+	if c.tunnel.onEvent != nil {
+		go c.tunnel.dispatch(c.finishSupervisor)
 	}
 	go c.runSupervisor(supervisorContext)
 	return nil
@@ -164,11 +150,10 @@ func (c *Client) RestartSession() {
 
 func (c *Client) Suspend() {
 	c.lifecycleAccess.Lock()
-	if c.suspended.Load() || c.closed {
+	if c.resumed != nil || c.closed {
 		c.lifecycleAccess.Unlock()
 		return
 	}
-	c.suspended.Store(true)
 	c.resumed = make(chan struct{})
 	session := c.publishedSession
 	c.lifecycleAccess.Unlock()
@@ -179,16 +164,11 @@ func (c *Client) Suspend() {
 }
 
 func (c *Client) Resume() {
-	if !c.suspended.Load() {
-		return
-	}
 	c.lifecycleAccess.Lock()
-	if !c.suspended.Load() {
-		c.lifecycleAccess.Unlock()
-		return
+	if c.resumed != nil {
+		close(c.resumed)
+		c.resumed = nil
 	}
-	c.suspended.Store(false)
-	close(c.resumed)
 	c.lifecycleAccess.Unlock()
 }
 
@@ -232,39 +212,51 @@ func (c *Client) ReadDataPacket(ctx context.Context) ([]byte, error) {
 }
 
 func (c *Client) ReadDataPackets(ctx context.Context) ([]*buf.Buffer, error) {
-	return c.readDataPackets(ctx, 0)
-}
-
-func (c *Client) ReadDataPacketBuffer(ctx context.Context) (*buf.Buffer, error) {
-	packetBuffers, err := c.readDataPackets(ctx, 1)
+	first, incoming, err := c.readDataPacket(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return packetBuffers[0], nil
+	packets := make([]*buf.Buffer, 1, 1+len(incoming))
+	packets[0] = first
+	for len(packets) < cap(packets) {
+		select {
+		case packet := <-incoming:
+			packets = append(packets, packet)
+		default:
+			return packets, nil
+		}
+	}
+	return packets, nil
 }
 
-func (c *Client) readDataPackets(ctx context.Context, maximumPackets int) ([]*buf.Buffer, error) {
+func (c *Client) ReadDataPacketBuffer(ctx context.Context) (*buf.Buffer, error) {
+	packetBuffer, _, err := c.readDataPacket(ctx)
+	return packetBuffer, err
+}
+
+func (c *Client) readDataPacket(ctx context.Context) (*buf.Buffer, <-chan *buf.Buffer, error) {
 	for {
 		c.lifecycleAccess.Lock()
 		stateChanged := c.stateChanged
 		terminalError := c.terminalError
 		closed := c.closed
+		var incoming <-chan *buf.Buffer
+		if c.publishedSession != nil {
+			incoming = c.publishedSession.Incoming()
+		}
 		c.lifecycleAccess.Unlock()
 		if terminalError != nil {
-			return nil, terminalError
+			return nil, nil, terminalError
 		}
 		if closed {
-			return nil, ErrClientClosed
-		}
-		packetBuffers := c.incomingDataPackets.Pop(maximumPackets)
-		if len(packetBuffers) > 0 {
-			return packetBuffers, nil
+			return nil, nil, ErrClientClosed
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		case <-stateChanged:
-		case <-c.incomingDataPackets.Wake():
+		case packet := <-incoming:
+			return packet, incoming, nil
 		}
 	}
 }
@@ -297,90 +289,14 @@ func (c *Client) DroppedOutgoingDataPackets() uint64 {
 }
 
 func (c *Client) TunnelConfiguration() TunnelConfiguration {
-	c.configurationAccess.RLock()
-	defer c.configurationAccess.RUnlock()
-	return cloneTunnelConfiguration(c.tunnelConfiguration)
-}
-
-func (c *Client) setTunnelConfiguration(configuration TunnelConfiguration) TunnelConfiguration {
-	c.configurationAccess.Lock()
-	c.tunnelConfiguration = configuration
-	c.configurationAccess.Unlock()
-	return configuration
-}
-
-func (c *Client) publishTunnelEvent(reason TunnelEventReason, configuration TunnelConfiguration) {
-	if c.options.OnTunnelEvent == nil {
-		return
-	}
-	c.tunnelEventAccess.Lock()
-	if !c.tunnelEventStopped {
-		c.tunnelEvents = append(c.tunnelEvents, TunnelEvent{
-			Reason:        reason,
-			Configuration: cloneTunnelConfiguration(configuration),
-		})
-	}
-	c.tunnelEventAccess.Unlock()
-	select {
-	case c.tunnelEventWake <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) runTunnelEventDispatcher() {
-	for {
-		c.tunnelEventAccess.Lock()
-		if c.tunnelEventStopped {
-			c.tunnelEvents = nil
-			c.tunnelEventAccess.Unlock()
-			return
-		}
-		if len(c.tunnelEvents) == 0 {
-			c.tunnelEventAccess.Unlock()
-			<-c.tunnelEventWake
-			continue
-		}
-		event := c.tunnelEvents[0]
-		c.tunnelEvents[0] = TunnelEvent{}
-		c.tunnelEvents = c.tunnelEvents[1:]
-		c.tunnelEventAccess.Unlock()
-		err := c.options.OnTunnelEvent(event)
-		if err == nil {
-			continue
-		}
-		failure := E.Errors(errTunnelEvent, E.Cause(err, "handle easyconnect tunnel event"))
-		c.tunnelEventAccess.Lock()
-		c.tunnelEventStopped = true
-		c.tunnelEvents = nil
-		c.tunnelEventAccess.Unlock()
-		c.lifecycleAccess.Lock()
-		session := c.currentSession
-		c.lifecycleAccess.Unlock()
-		c.setTerminalError(failure)
-		if session != nil {
-			session.Fail(failure)
-		}
-		return
-	}
-}
-
-func (c *Client) pushIncomingDataPacketContext(ctx context.Context, packetBuffer *buf.Buffer) {
-	if packetBuffer == nil {
-		return
-	}
-	if packetBuffer.IsEmpty() {
-		packetBuffer.Release()
-		return
-	}
-	if !c.incomingDataPackets.Push(ctx, packetBuffer) {
-		packetBuffer.Release()
-	}
+	return c.tunnel.configurationSnapshot()
 }
 
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.lifecycleAccess.Lock()
 		c.closed = true
+		c.tunnel.close()
 		if c.supervisorCancel != nil {
 			c.supervisorCancel()
 		}
@@ -388,15 +304,6 @@ func (c *Client) Close() error {
 		supervisorDone := c.supervisorDone
 		c.signalStateChangedLocked()
 		c.lifecycleAccess.Unlock()
-		c.incomingDataPackets.Close()
-		c.tunnelEventAccess.Lock()
-		c.tunnelEventStopped = true
-		c.tunnelEvents = nil
-		c.tunnelEventAccess.Unlock()
-		select {
-		case c.tunnelEventWake <- struct{}{}:
-		default:
-		}
 		if session != nil {
 			c.closeErr = E.Errors(c.closeErr, session.Close())
 		}
@@ -404,7 +311,6 @@ func (c *Client) Close() error {
 			<-supervisorDone
 		}
 		c.httpTransport.CloseIdleConnections()
-		c.incomingDataPackets.Drain((*buf.Buffer).Release)
 	})
 	return c.closeErr
 }
