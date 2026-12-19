@@ -91,7 +91,7 @@ func (k *dataChannelKeepalive) reaches(destination netip.Addr, filter *resourceF
 type dataChannelProbeTarget interface {
 	lastWrite() time.Time
 	lastInbound() time.Time
-	WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
+	enqueueDataChannelProbe(packetBuffer *buf.Buffer) error
 }
 
 func (k *dataChannelKeepalive) run(ctx context.Context, session dataChannelProbeTarget) error {
@@ -104,18 +104,24 @@ func (k *dataChannelKeepalive) run(ctx context.Context, session dataChannelProbe
 		case <-timer.C:
 		}
 		now := time.Now()
+		inboundSilence := now.Sub(session.lastInbound())
+		if k.timeout > 0 && inboundSilence > k.timeout {
+			return E.Extend(ErrDataChannelTimeout, "receive channel silent for ", inboundSilence.Round(time.Second))
+		}
 		// Probing an active tunnel would only add a datagram the reference
 		// client never sends; the state tables are already being refreshed.
-		if idle := now.Sub(session.lastWrite()); idle < k.interval {
-			timer.Reset(k.interval - idle)
+		// When receive-channel timeout detection is enabled, continuous
+		// outbound writes alone must not suppress probing a silent receive
+		// channel, because upload and receive use separate TCP connections.
+		idle := now.Sub(session.lastWrite())
+		if k.timeout > 0 {
+			idle = max(idle, inboundSilence)
+		}
+		if idle < k.interval {
+			timer.Reset(min(k.interval-idle, k.interval))
 			continue
 		}
-		if k.timeout > 0 {
-			if silence := now.Sub(session.lastInbound()); silence > k.timeout {
-				return E.Extend(ErrDataChannelTimeout, "receive channel silent for ", silence.Round(time.Second))
-			}
-		}
-		err := session.WriteDataPacketBuffers([]*buf.Buffer{k.buildProbe()})
+		err := session.enqueueDataChannelProbe(k.buildProbe())
 		if err != nil {
 			return err
 		}

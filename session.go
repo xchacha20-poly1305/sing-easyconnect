@@ -41,7 +41,7 @@ type tunnelSession struct {
 	// does: a tunnel that ends takes its backlog with it.
 	outgoing *dataPacketQueue[*buf.Buffer]
 
-	writeAccess         sync.Mutex
+	// writeFrames is owned exclusively by runOutgoingDataPacketWriter.
 	writeFrames         net.Buffers
 	writeDeadlineFailed sync.Once
 	lastWriteTime       atomic.Int64
@@ -263,13 +263,13 @@ func (s *tunnelSession) TunnelConfiguration() TunnelConfiguration {
 	return s.configuration
 }
 
-func (s *tunnelSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
+// writeDataPacketBuffers writes a batch of outbound datagrams to the upload
+// channel. It is called exclusively by runOutgoingDataPacketWriter.
+func (s *tunnelSession) writeDataPacketBuffers(packetBuffers []*buf.Buffer) error {
 	defer buf.ReleaseMulti(packetBuffers)
 	if !s.ready.Load() {
 		return ErrDataChannelNotReady
 	}
-	s.writeAccess.Lock()
-	defer s.writeAccess.Unlock()
 	frames := s.writeFrames[:0]
 	for index, packetBuffer := range packetBuffers {
 		if s.filter != nil && !s.filter.permits(packetBuffer.Bytes()) {

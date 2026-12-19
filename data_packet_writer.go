@@ -17,6 +17,21 @@ func (s *tunnelSession) EnqueueDataPacketBuffers(packetBuffers []*buf.Buffer) er
 	return nil
 }
 
+func (s *tunnelSession) enqueueDataChannelProbe(packetBuffer *buf.Buffer) error {
+	packetBuffers := [1]*buf.Buffer{packetBuffer}
+	if s.outgoing.TryPushBatch(packetBuffers[:]) == 1 {
+		return nil
+	}
+	packetBuffer.Release()
+	if s.outgoing.Closed() {
+		return ErrDataChannelNotReady
+	}
+	// A full queue means outbound traffic is already queued for the upload
+	// channel; dropping the probe avoids inflating droppedOutgoing and keeps
+	// the keepalive goroutine from blocking on a stalled upload write.
+	return nil
+}
+
 func (s *tunnelSession) runOutgoingDataPacketWriter() {
 	defer s.outgoing.Drain((*buf.Buffer).Release)
 	var packetBuffers []*buf.Buffer
@@ -35,7 +50,7 @@ func (s *tunnelSession) runOutgoingDataPacketWriter() {
 		}
 		// The session releases the buffers and fails itself on a write error,
 		// which the supervisor turns into a reconnection.
-		err := s.WriteDataPacketBuffers(packetBuffers)
+		err := s.writeDataPacketBuffers(packetBuffers)
 		if err != nil {
 			s.logger.Debug(E.Cause(err, "write outbound data packets"))
 		}

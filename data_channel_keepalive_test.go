@@ -44,6 +44,12 @@ func (t *probeTarget) lastInbound() time.Time {
 	return t.inbound
 }
 
+func (t *probeTarget) markWrite() {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.write = time.Now()
+}
+
 func (t *probeTarget) markInbound() {
 	t.access.Lock()
 	defer t.access.Unlock()
@@ -56,13 +62,11 @@ func (t *probeTarget) probes() int {
 	return len(t.written)
 }
 
-func (t *probeTarget) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
+func (t *probeTarget) enqueueDataChannelProbe(packetBuffer *buf.Buffer) error {
 	t.access.Lock()
 	defer t.access.Unlock()
-	for _, packetBuffer := range packetBuffers {
-		t.written = append(t.written, append([]byte(nil), packetBuffer.Bytes()...))
-		packetBuffer.Release()
-	}
+	t.written = append(t.written, append([]byte(nil), packetBuffer.Bytes()...))
+	packetBuffer.Release()
 	t.write = time.Now()
 	return t.writeErr
 }
@@ -215,6 +219,64 @@ func TestDataChannelKeepAliveDropsASilentReceiveChannel(t *testing.T) {
 		time.Sleep(4 * interval)
 		synctest.Wait()
 		require.ErrorIs(t, <-done, ErrDataChannelTimeout)
+	})
+}
+
+func TestDataChannelKeepAliveDropsASilentReceiveChannelDuringOutboundTraffic(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		keepalive := newTestKeepalive(t, interval, 90*time.Second)
+		target := newProbeTarget()
+		done := make(chan error, 1)
+		go func() {
+			done <- keepalive.run(t.Context(), target)
+		}()
+
+		// Continuous outbound traffic refreshes lastWrite() well inside
+		// interval, while the separate receive connection stays silent.
+		for range 12 {
+			time.Sleep(10 * time.Second)
+			target.markWrite()
+			synctest.Wait()
+		}
+		require.GreaterOrEqual(t, target.probes(), 1)
+		require.ErrorIs(t, <-done, ErrDataChannelTimeout)
+	})
+}
+
+func TestDataChannelKeepAliveDoesNotBlockOnStalledUploadWrite(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 30 * time.Second
+		const queueLength = 2
+		session, upload, dropped := newWriterTestSession(t, queueLength)
+		session.markWritten()
+		session.markInbound()
+		session.running.Go(session.runOutgoingDataPacketWriter)
+
+		// First packet stalls in upload.Write; next packets fill the queue.
+		require.NoError(t, session.EnqueueDataPacketBuffers(newPacketBuffersFrom([][]byte{{1}})))
+		<-upload.writing
+		for range queueLength {
+			require.NoError(t, session.EnqueueDataPacketBuffers(newPacketBuffersFrom([][]byte{{2}})))
+		}
+
+		keepalive := newTestKeepalive(t, interval, 90*time.Second)
+		done := make(chan error, 1)
+		go func() {
+			done <- keepalive.run(t.Context(), session)
+		}()
+
+		time.Sleep(4 * interval)
+		synctest.Wait()
+		require.ErrorIs(t, <-done, ErrDataChannelTimeout)
+		// Dropped keepalive probes must not inflate droppedOutgoing.
+		require.Zero(t, dropped.Load())
+
+		close(upload.released)
+		session.outgoing.Close()
+		session.running.Wait()
 	})
 }
 
