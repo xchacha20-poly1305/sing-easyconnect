@@ -46,7 +46,7 @@ func TestHandleACKQ(t *testing.T) {
 			name:        "sequence mismatch",
 			requestType: timqTypeHeartbeat,
 			reply:       ackqMessage{Type: ackqTypeHeartbeatReply, Sequence: sequence + 1, Extra: 60},
-			wantErr:     ErrSessionRejected,
+			wantReplied: true,
 		},
 		{
 			name:        "gateway timeout",
@@ -73,7 +73,7 @@ func TestHandleACKQ(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			channel := &keepaliveChannel{requested: sequence, logger: logger.NOP()}
+			channel := &keepaliveChannel{logger: logger.NOP()}
 			replied, err := channel.handleACKQ(t.Context(), testCase.reply, testCase.requestType)
 			if testCase.wantErr != nil {
 				require.ErrorIs(t, err, testCase.wantErr)

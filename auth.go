@@ -2,7 +2,6 @@ package easyconnect
 
 import (
 	"context"
-	"encoding/hex"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,7 +13,6 @@ import (
 
 const (
 	logoutTimeout   = 10 * time.Second
-	twfIDLength     = 16
 	defaultLanguage = "en_US"
 
 	// Auth.Result of login_psw.csp, as parseAuthResult reads it.
@@ -27,7 +25,6 @@ const (
 
 type webSession struct {
 	httpClient *http.Client
-	twfID      string
 	parameters tunnelParameters
 	resources  []Resource
 	hosts      []DNSHost
@@ -55,10 +52,6 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 	if err != nil {
 		return nil, E.Cause(err, "login_auth.csp")
 	}
-	_, err = parseTwfID(document)
-	if err != nil {
-		return nil, E.Cause(err, "login_auth.csp")
-	}
 
 	document, err = requestXML(ctx, httpClient, http.MethodPost, c.endpointURL("/por/login_psw.csp", authQuery), url.Values{
 		"svpn_name":     {c.options.Username},
@@ -68,10 +61,6 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 		return nil, E.Cause(err, "login_psw.csp")
 	}
 	err = checkLoginPasswordResult(document)
-	if err != nil {
-		return nil, E.Cause(err, "login_psw.csp")
-	}
-	twfID, err := parseTwfID(document)
 	if err != nil {
 		return nil, E.Cause(err, "login_psw.csp")
 	}
@@ -86,7 +75,6 @@ func (c *Client) authenticate(ctx context.Context) (*webSession, error) {
 	}
 	session := &webSession{
 		httpClient: httpClient,
-		twfID:      twfID,
 		parameters: parameters,
 	}
 	if c.options.ResourceRoutesDisabled {
@@ -121,10 +109,7 @@ func (c *Client) releaseWebSession(session *webSession) {
 
 func checkLoginAuthResult(document *xmlElement) error {
 	imageCode, err := strconv.Atoi(document.text("RndImg"))
-	if err != nil {
-		return authenticationError(document.text("Message"), "missing RndImg")
-	}
-	if imageCode == 1 {
+	if err == nil && imageCode == 1 {
 		return markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requires an image verification code"))
 	}
 	return nil
@@ -158,19 +143,4 @@ func additionalAuthenticationError(document *xmlElement) error {
 		return markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requires additional authentication: ", nextService))
 	}
 	return markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requires additional authentication ", document.text("NextAuth")))
-}
-
-func parseTwfID(document *xmlElement) (string, error) {
-	twfID := document.text("TwfID")
-	if twfID == "" {
-		return "", E.New("missing TwfID")
-	}
-	if len(twfID) != twfIDLength {
-		return "", E.New("invalid TwfID length ", len(twfID))
-	}
-	_, err := hex.DecodeString(twfID)
-	if err != nil {
-		return "", E.Cause(err, "invalid TwfID")
-	}
-	return twfID, nil
 }

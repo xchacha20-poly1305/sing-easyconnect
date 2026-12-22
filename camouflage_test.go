@@ -57,17 +57,22 @@ func TestReadCamouflageServerAck(t *testing.T) {
 		require.Equal(t, 0, reader.Len())
 	})
 
-	t.Run("wrong record type", func(t *testing.T) {
+	t.Run("arbitrary record and handshake types", func(t *testing.T) {
 		t.Parallel()
 		reply := bytes.Clone(camouflageServerAck)
-		reply[0] = 0x15 // alert
-		require.ErrorIs(t, readCamouflageServerAck(bytes.NewReader(reply)), ErrProtocolNotSupported)
+		reply[0] = 0x15 // alert record type
+		reply[5] = 0x01 // client hello handshake type
+		reader := bytes.NewReader(reply)
+		require.NoError(t, readCamouflageServerAck(reader))
+		require.Equal(t, 0, reader.Len())
 	})
 
-	t.Run("wrong handshake type", func(t *testing.T) {
+	t.Run("oversized record", func(t *testing.T) {
 		t.Parallel()
-		reply := bytes.Clone(camouflageServerAck)
-		reply[5] = 0x01 // client hello
-		require.ErrorIs(t, readCamouflageServerAck(bytes.NewReader(reply)), ErrProtocolNotSupported)
+		reply := []byte{0x16, 0x03, 0x01, 0x00, 0x00}
+		binary.BigEndian.PutUint16(reply[3:5], tlsMaximumRecordLength+1)
+		err := readCamouflageServerAck(bytes.NewReader(reply))
+		require.ErrorContains(t, err, "oversized camouflage record")
+		require.False(t, isTerminalError(err))
 	})
 }

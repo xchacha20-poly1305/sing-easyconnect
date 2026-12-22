@@ -8,12 +8,9 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const (
-	sslContextLength = 64
-	// The session prefix used by every tunnel message sits in the middle of the
-	// sslctx blob; ConfManager logs it as svpnsessionId.
-	sslContextSessionOffset = 32
-)
+// The session prefix used by every tunnel message sits in the middle of the
+// sslctx blob; ConfManager logs it as svpnsessionId.
+const sslContextSessionOffset = 32
 
 // tunnelParameters are the pieces of conf.csp the data plane needs.
 type tunnelParameters struct {
@@ -34,7 +31,7 @@ func parseTunnelParameters(document *xmlElement) (tunnelParameters, error) {
 	if err != nil {
 		return parameters, E.Cause(err, "invalid sslctx")
 	}
-	if len(sslContext) != sslContextLength {
+	if len(sslContext) < sslContextSessionOffset+SessionIDLength {
 		return parameters, E.New("invalid sslctx length ", len(sslContext))
 	}
 	parameters.session, err = parseSessionID(sslContext[sslContextSessionOffset : sslContextSessionOffset+SessionIDLength])

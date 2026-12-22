@@ -25,8 +25,14 @@ const confDocument = `<?xml version="1.0" encoding="utf-8"?>
 	</SSLEigenvalue>
 </Conf>`
 
+const testSSLContextLength = 64
+
 func testSSLContext(session string) string {
-	sslContext := make([]byte, sslContextLength)
+	return testSSLContextOfLength(session, testSSLContextLength)
+}
+
+func testSSLContextOfLength(session string, length int) string {
+	sslContext := make([]byte, length)
 	copy(sslContext, "0123456789abcdef0123456789abcdef")
 	copy(sslContext[sslContextSessionOffset:], session)
 	return hex.EncodeToString(sslContext)
@@ -63,6 +69,14 @@ func TestParseTunnelParametersRejectsShortSSLContext(t *testing.T) {
 	require.ErrorContains(t, err, "invalid sslctx length")
 }
 
+func TestParseTunnelParametersAcceptsLongerSSLContext(t *testing.T) {
+	t.Parallel()
+	document := parseXMLString(t, fmt.Sprintf(confDocument, testSSLContextOfLength("fedcba9876543210", testSSLContextLength+16)))
+	parameters, err := parseTunnelParameters(document)
+	require.NoError(t, err)
+	require.Equal(t, mustSessionID(t, "fedcba9876543210"), parameters.session)
+}
+
 func TestScopedElementLookup(t *testing.T) {
 	t.Parallel()
 	document := testConfDocument(t, "fedcba9876543210")
@@ -94,7 +108,10 @@ func TestCheckLoginAuthResult(t *testing.T) {
 		{
 			name:     "missing image code",
 			document: `<Auth><ErrorCode>1</ErrorCode></Auth>`,
-			wantErr:  ErrAuthenticationFailed,
+		},
+		{
+			name:     "non-numeric image code",
+			document: `<Auth><RndImg>invalid</RndImg></Auth>`,
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -150,38 +167,6 @@ func TestCheckLoginPasswordResult(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-		})
-	}
-}
-
-func TestParseTwfID(t *testing.T) {
-	t.Parallel()
-	for _, testCase := range []struct {
-		name     string
-		document string
-		want     string
-		wantErr  string
-	}{
-		{
-			name:     "valid",
-			document: `<Auth><TwfID>1d1731cb9fce86f7</TwfID></Auth>`,
-			want:     "1d1731cb9fce86f7",
-		},
-		{
-			name:     "too short",
-			document: `<Auth><TwfID>1d17</TwfID></Auth>`,
-			wantErr:  "invalid TwfID length",
-		},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-			twfID, err := parseTwfID(parseXMLString(t, testCase.document))
-			if testCase.wantErr != "" {
-				require.ErrorContains(t, err, testCase.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, testCase.want, twfID)
 		})
 	}
 }

@@ -88,11 +88,6 @@ func parseSessionID(text []byte) (sessionID, error) {
 	if len(text) != SessionIDLength {
 		return id, E.New("invalid session id length ", len(text))
 	}
-	var decoded [SessionIDLength / 2]byte
-	_, err := hex.Decode(decoded[:], text)
-	if err != nil {
-		return id, E.Cause(err, "invalid session id")
-	}
 	copy(id[:], text)
 	return id, nil
 }

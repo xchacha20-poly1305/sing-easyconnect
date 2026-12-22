@@ -190,7 +190,7 @@ func TestParseSessionID(t *testing.T) {
 	}{
 		{name: "valid", input: "0123456789abcdef", want: "0123456789abcdef"},
 		{name: "too short", input: "0123456789abcde", wantErr: "invalid session id length"},
-		{name: "non hex", input: "0123456789abcdeg", wantErr: "invalid session id"},
+		{name: "non hex", input: "0123456789abcdeg", want: "0123456789abcdeg"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()

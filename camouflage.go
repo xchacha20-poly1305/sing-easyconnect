@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/binary"
-	"encoding/hex"
 	"io"
 	"net"
 
@@ -64,16 +63,12 @@ const (
 	camouflageRandomL3VPN byte = 0x43
 )
 
-// TLS record and handshake tags used by the camouflage exchange.
+// TLS record framing constants used when skipping the camouflage reply.
 const (
-	tlsRecordChangeCipherSpec byte = 0x14
-	tlsRecordHandshake        byte = 0x16
-	tlsHandshakeServerHello   byte = 0x02
-
 	tlsRecordHeaderLength = 5
 	// tlsMaximumRecordLength is the largest record TLS 1.0 may send. Nothing in
 	// the camouflage exchange comes close; the bound is here so a desynchronized
-	// stream fails instead of allocating whatever the length field claims.
+	// stream fails instead of discarding arbitrary amounts of data.
 	tlsMaximumRecordLength = 1 << 14
 )
 
@@ -133,44 +128,31 @@ func dialCamouflagedConn(ctx context.Context, dialer N.Dialer, destination M.Soc
 }
 
 func readCamouflageServerAck(reader io.Reader) error {
-	serverHello, err := readTLSRecord(reader, tlsRecordHandshake)
-	if err != nil {
-		return E.Cause(err, "read camouflage server hello")
-	}
-	if len(serverHello) == 0 || serverHello[0] != tlsHandshakeServerHello {
-		return E.Extend(ErrProtocolNotSupported, "unexpected camouflage server hello ",
-			hex.EncodeToString(serverHello[:min(8, len(serverHello))]))
-	}
-	_, err = readTLSRecord(reader, tlsRecordChangeCipherSpec)
-	if err != nil {
-		return E.Cause(err, "read camouflage server change cipher spec")
-	}
-	_, err = readTLSRecord(reader, tlsRecordHandshake)
-	if err != nil {
-		return E.Cause(err, "read camouflage server ack")
+	for _, label := range []string{
+		"read camouflage server hello",
+		"read camouflage server change cipher spec",
+		"read camouflage server ack",
+	} {
+		err := readTLSRecord(reader)
+		if err != nil {
+			return E.Cause(err, label)
+		}
 	}
 	return nil
 }
 
-func readTLSRecord(reader io.Reader, recordType byte) ([]byte, error) {
+func readTLSRecord(reader io.Reader) error {
 	var header [tlsRecordHeaderLength]byte
 	_, err := io.ReadFull(reader, header[:])
 	if err != nil {
-		return nil, err
-	}
-	if header[0] != recordType {
-		return nil, E.Extend(ErrProtocolNotSupported, "unexpected camouflage record type ", header[0])
+		return err
 	}
 	length := binary.BigEndian.Uint16(header[3:5])
 	if length > tlsMaximumRecordLength {
-		return nil, E.Extend(ErrProtocolNotSupported, "oversized camouflage record of ", length, " bytes")
+		return E.New("oversized camouflage record of ", length, " bytes")
 	}
-	payload := make([]byte, length)
-	_, err = io.ReadFull(reader, payload)
-	if err != nil {
-		return nil, err
-	}
-	return payload, nil
+	_, err = io.CopyN(io.Discard, reader, int64(length))
+	return err
 }
 
 func camouflageHandshake(conn net.Conn, randomSuffix byte, sessionPrefix camouflageSessionPrefix) error {

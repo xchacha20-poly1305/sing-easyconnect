@@ -15,11 +15,10 @@ import (
 // It exchanges TIMQ and ACKQ messages that keep the gateway session alive,
 // and its failure is how a dead gateway is noticed.
 type keepaliveChannel struct {
-	conn      net.Conn
-	session   sessionID
-	options   keepaliveOptions
-	requested uint32
-	logger    logger.ContextLogger
+	conn    net.Conn
+	session sessionID
+	options keepaliveOptions
+	logger  logger.ContextLogger
 }
 
 // keepaliveOptions are the settings of one keepalive channel.
@@ -83,12 +82,12 @@ func (c *keepaliveChannel) run(ctx context.Context) error {
 }
 
 func (c *keepaliveChannel) exchange(ctx context.Context, requestType uint32) error {
-	c.requested = c.options.sequence.value()
+	requested := c.options.sequence.value()
 	err := c.conn.SetWriteDeadline(time.Now().Add(c.options.timeout))
 	if err != nil {
 		return err
 	}
-	err = writeTIMQ(c.conn, requestType, c.requested, c.session)
+	err = writeTIMQ(c.conn, requestType, requested, c.session)
 	if err != nil {
 		return E.Cause(err, "write TIMQ type ", requestType)
 	}
@@ -100,9 +99,6 @@ func (c *keepaliveChannel) exchange(ctx context.Context, requestType uint32) err
 		reply, err := readACKQ(c.conn)
 		if err != nil {
 			return E.Cause(err, "read ACKQ for TIMQ type ", requestType)
-		}
-		if reply.Session != c.session {
-			return E.Extend(ErrSessionRejected, "ACKQ session mismatch")
 		}
 		replied, handleErr := c.handleACKQ(ctx, reply, requestType)
 		if handleErr != nil {
@@ -120,7 +116,7 @@ func (c *keepaliveChannel) handleACKQ(ctx context.Context, reply ackqMessage, re
 		if requestType != timqTypeHandshake {
 			break
 		}
-		return c.acceptReply(reply)
+		return true, nil
 	case ackqTypeHeartbeatExtend, ackqTypeHeartbeatReply:
 		if requestType != timqTypeHeartbeat {
 			break
@@ -130,7 +126,7 @@ func (c *keepaliveChannel) handleACKQ(ctx context.Context, reply ackqMessage, re
 			// on zero the reference client stops its keepalive thread.
 			return false, E.Extend(ErrSessionRejected, "gateway stopped extending the session")
 		}
-		return c.acceptReply(reply)
+		return true, nil
 	case ackqTypeTimeout:
 		return false, ErrSessionTimeout
 	case ackqTypeNewSession:
@@ -142,13 +138,6 @@ func (c *keepaliveChannel) handleACKQ(ctx context.Context, reply ackqMessage, re
 	c.logger.DebugContext(ctx, "ignoring ACKQ type ", reply.Type,
 		" sequence ", reply.Sequence, " extra ", reply.Extra)
 	return false, nil
-}
-
-func (c *keepaliveChannel) acceptReply(reply ackqMessage) (bool, error) {
-	if reply.Sequence != c.requested {
-		return false, E.Extend(ErrSessionRejected, "ACKQ sequence ", reply.Sequence, " for TIMQ sequence ", c.requested)
-	}
-	return true, nil
 }
 
 func (c *keepaliveChannel) Close() error {
